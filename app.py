@@ -1,8 +1,10 @@
 from collections import Counter
+from difflib import get_close_matches
 import html
 import os
 import re
 from math import ceil
+import time
 
 import docx
 import pandas as pd
@@ -12,7 +14,11 @@ from google import genai
 from google.genai import errors
 from PyPDF2 import PdfReader
 from PyPDF2.errors import PdfReadError
+import pymupdf
 
+
+GEMINI_MODEL = "gemini-3.8-flash"
+DOCUMENT_EXTRACTION_VERSION = 2
 
 st.set_page_config(
     page_title="DocuMind AI | Document Assistant",
@@ -189,9 +195,79 @@ st.markdown(
 )
 
 
+def clean_extracted_text(text):
+    text = (text or "").replace("\u00ad", "")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n[ \t]+", "\n", text)
+    text = re.sub(r"(?<=[A-Za-z])-\n(?=[A-Za-z])", "", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    text = re.sub(r"\s+([,.;!?:%])", r"\1", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def text_quality_score(text):
+    words = re.findall(r"\b[\w'-]+\b", text)
+    joined_words = sum(len(word) >= 22 for word in words)
+    return len(words) - 2 * joined_words
+
+
 def get_pdf_pages(file):
+    file.seek(0)
     pdf = PdfReader(file)
-    return [page.extract_text() or "" for page in pdf.pages]
+    pages = [clean_extracted_text(page.extract_text()) for page in pdf.pages]
+
+    try:
+        file.seek(0)
+        fitz_document = pymupdf.open(stream=file.read(), filetype="pdf")
+        tessdata_candidates = [
+            os.getenv("TESSDATA_PREFIX"),
+            r"C:\Program Files\Tesseract-OCR\tessdata",
+            r"C:\Program Files (x86)\Tesseract-OCR\tessdata",
+            "/usr/share/tesseract-ocr/5/tessdata",
+            "/usr/share/tesseract-ocr/4.00/tessdata",
+            "/usr/share/tessdata",
+        ]
+        tessdata = next(
+            (
+                path
+                for path in tessdata_candidates
+                if path and os.path.isdir(path)
+            ),
+            None,
+        )
+        for index, page in enumerate(fitz_document):
+            fitz_text = clean_extracted_text(page.get_text("text", sort=True))
+            if text_quality_score(fitz_text) > text_quality_score(pages[index]):
+                pages[index] = fitz_text
+            page_words = re.findall(r"\b[\w'-]+\b", pages[index])
+            joined_words = [word for word in page_words if len(word) >= 22]
+            if len(page_words) >= 40 and len(joined_words) < 2:
+                continue
+            try:
+                text_page = page.get_textpage_ocr(
+                    language="eng",
+                    dpi=300,
+                    full=True,
+                    tessdata=tessdata,
+                )
+                ocr_text = clean_extracted_text(page.get_text("text", textpage=text_page))
+                ocr_words = re.findall(r"\b[\w'-]+\b", ocr_text)
+                if (
+                    ocr_text
+                    and len(ocr_words) >= len(page_words) * 0.8
+                    and text_quality_score(ocr_text) > text_quality_score(pages[index])
+                ):
+                    pages[index] = ocr_text
+            except (pymupdf.mupdf.FzErrorBase, RuntimeError, ValueError):
+                continue
+        fitz_document.close()
+    except (pymupdf.mupdf.FzErrorBase, RuntimeError, ValueError):
+        pass
+
+    file.seek(0)
+    return pages
 
 
 def get_text_from_pdf(file):
@@ -249,6 +325,20 @@ def get_retry_delay_seconds(error):
     return None
 
 
+def generate_gemini_content(contents):
+    for attempt in range(2):
+        try:
+            return client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=contents,
+            )
+        except errors.APIError as error:
+            if attempt == 0 and error.code in {500, 502, 503, 504}:
+                time.sleep(1)
+                continue
+            raise
+
+
 def build_passages(doc_text, pdf_pages):
     source_pages = (
         [(page_number, text) for page_number, text in enumerate(pdf_pages, start=1)]
@@ -290,10 +380,14 @@ def generate_local_answer(question, passages):
         else:
             answer = "No readable passages were found in this document."
     else:
-        ranked = [
-            (len(query_terms.intersection(passage["tokens"])), index, passage)
-            for index, passage in enumerate(passages)
-        ]
+        ranked = []
+        for index, passage in enumerate(passages):
+            exact_matches = query_terms.intersection(passage["tokens"])
+            fuzzy_matches = set()
+            for query_term in query_terms - exact_matches:
+                if get_close_matches(query_term, list(passage["tokens"]), n=1, cutoff=0.82):
+                    fuzzy_matches.add(query_term)
+            ranked.append((len(exact_matches) + len(fuzzy_matches) * 0.75, index, passage))
         ranked = [item for item in ranked if item[0] > 0]
         top_matches = sorted(ranked, key=lambda item: (-item[0], item[1]))[:3]
         selected = [passage for _, _, passage in sorted(top_matches, key=lambda item: item[1])]
@@ -476,6 +570,7 @@ def render_document_assistant(preserve_document=False):
 
     if not uploaded and not (preserve_document and st.session_state.get("doc_text") is not None):
         st.session_state.pop("active_document_file_id", None)
+        st.session_state.pop("document_extraction_version", None)
         st.session_state.pop("doc_text", None)
         st.session_state.pop("pdf_pages", None)
         st.session_state.pop("document_name", None)
@@ -489,7 +584,10 @@ def render_document_assistant(preserve_document=False):
 
     if uploaded:
         file_id = uploaded.file_id
-        if file_id != st.session_state.get("active_document_file_id"):
+        if (
+            file_id != st.session_state.get("active_document_file_id")
+            or st.session_state.get("document_extraction_version") != DOCUMENT_EXTRACTION_VERSION
+        ):
             uploaded.seek(0)
             extension = uploaded.name.rsplit(".", 1)[-1].lower()
             pdf_pages = []
@@ -508,6 +606,7 @@ def render_document_assistant(preserve_document=False):
                 st.error(f"Unable to read this document: {error}")
                 st.stop()
             st.session_state["active_document_file_id"] = file_id
+            st.session_state["document_extraction_version"] = DOCUMENT_EXTRACTION_VERSION
             st.session_state["doc_text"] = doc_text
             st.session_state["pdf_pages"] = pdf_pages
             st.session_state["document_name"] = uploaded.name
@@ -548,6 +647,7 @@ def render_document_assistant(preserve_document=False):
         st.session_state["uploader_version"] = st.session_state.get("uploader_version", 0) + 1
         for key in (
             "active_document_file_id",
+            "document_extraction_version",
             "doc_text",
             "pdf_pages",
             "document_name",
@@ -618,6 +718,8 @@ You are DocuMind AI. Answer only from the provided document context.
 If the answer is not present, say "Not found in this document."
 Keep the answer concise (no more than 5 sentences). For PDFs, cite the relevant page
 using exact markers such as [Page 2]. Only cite page numbers shown in the context.
+Preserve exact names, numbers, dates, units, symbols, and punctuation from the document.
+Do not silently correct misspellings or approximate close words.
 Do not include a separate source list.
 
 DOCUMENT:
@@ -628,10 +730,7 @@ ANSWER:
 """
                 try:
                     with st.spinner("Asking Gemini about your document..."):
-                        response = client.models.generate_content(
-                            model="gemini-3.8-flash",
-                            contents=prompt,
-                        )
+                        response = generate_gemini_content(prompt)
                 except errors.APIError as error:
                     api_error = error
 
@@ -665,7 +764,16 @@ ANSWER:
                         "[View quota](https://ai.dev/rate-limit)."
                     )
                 elif api_error:
-                    st.info(f"Gemini is unavailable (error {api_error.code}). Showing local document matches now.")
+                    if api_error.code in {500, 502, 503, 504}:
+                        st.info(
+                            f"Gemini's service is temporarily unavailable (HTTP {api_error.code}) "
+                            "after a retry. Showing local document matches now; try again shortly."
+                        )
+                    else:
+                        st.info(
+                            f"Gemini request failed (HTTP {api_error.code}). "
+                            "Showing local document matches now."
+                        )
                 elif client is not None:
                     st.info("Gemini returned no answer. Showing local document matches instead.")
                 append_local_answer(question.strip(), get_local_passages(doc_text, pdf_pages))
@@ -766,16 +874,14 @@ You are DocuMind AI. Summarize only the provided document context; do not invent
 Return concise Markdown with exactly these sections: Summary, Key points (3-5 bullets),
 and Main topics (up to 5 bullets). Keep the entire response under 250 words.
 For PDFs, cite source pages using exact markers like [Page 2]. Only cite pages shown below.
+Preserve exact names, numbers, dates, units, symbols, and punctuation from the document.
 
 DOCUMENT:
 {document_context}
 """
             try:
                 with st.spinner("Reading your document and preparing a summary..."):
-                    response = client.models.generate_content(
-                        model="gemini-3.8-flash",
-                        contents=prompt,
-                    )
+                    response = generate_gemini_content(prompt)
                 if response.text and response.text.strip():
                     summary_text = response.text.strip()
                     valid_pages = set(range(1, len(pdf_pages) + 1))
@@ -802,7 +908,16 @@ DOCUMENT:
             if client is None:
                 st.info("Gemini isn't configured. Showing an extractive summary from the document text.")
             elif summary_error:
-                st.info(f"Gemini is unavailable (error {summary_error.code}). Showing an extractive summary instead.")
+                if summary_error.code in {500, 502, 503, 504}:
+                    st.info(
+                        f"Gemini's service is temporarily unavailable (HTTP {summary_error.code}) "
+                        "after a retry. Showing an extractive summary instead; try again shortly."
+                    )
+                else:
+                    st.info(
+                        f"Gemini request failed (HTTP {summary_error.code}). "
+                        "Showing an extractive summary instead."
+                    )
             else:
                 st.info("Gemini returned no summary. Showing an extractive summary instead.")
             summary = generate_local_summary(doc_text, st.session_state.get("pdf_pages", []))

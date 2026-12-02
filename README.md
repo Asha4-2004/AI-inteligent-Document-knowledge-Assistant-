@@ -23,7 +23,7 @@ The app extracts text from an uploaded document and shows its basic details and 
 - **Language:** Python 3.13 (validated in the development environment)
 - **Backend and UI:** Streamlit
 - **Styling:** Custom CSS and Streamlit components
-- **Document extraction:** PyPDF2, python-docx, pandas
+- **Document extraction:** PyPDF2, PyMuPDF, python-docx, pandas
 - **LLM / AI model:** Google Gemini API, `gemini-3.8-flash`
 - **Configuration:** python-dotenv and `GOOGLE_API_KEY`
 - **Database / vector database:** None; documents and chat history use Streamlit session state
@@ -69,6 +69,10 @@ conda activate documind
 pip install -r requirements.txt
 ```
 
+Scanned or image-only PDFs use Tesseract OCR. Windows users can install it with
+`winget install -e --id UB-Mannheim.TesseractOCR`; Streamlit Cloud installs it from
+the root `packages.txt` file.
+
 ### 4. Configure Gemini (optional)
 
 Set the key for the current PowerShell session:
@@ -104,6 +108,10 @@ Open the local URL printed by Streamlit, usually `http://localhost:8501`. The ap
 ## Features
 
 - Upload PDF, DOCX, TXT, and CSV documents; view extracted word count and PDF page count
+- Automatically OCR scanned or image-only PDF pages at higher resolution when normal text extraction finds too little text
+- Prefer the PDF text extraction that better preserves word spacing, then use OCR when a page has little readable text
+- Preserve document names, numbers, symbols, and punctuation in extracted context and AI prompts
+- Use fuzzy local keyword matching to tolerate small OCR mistakes
 - Ask document questions using Gemini 3.8 Flash and receive concise answers with model-provided PDF page references
 - Switch to fast local keyword search that does not require an API key
 - Automatically use local matching when Gemini is unavailable or request quota is exhausted
@@ -139,7 +147,7 @@ Streamlit reads and extracts text
         +---- Document Summary view ----> Gemini summary or extractive text fallback
 ```
 
-There is no separate REST backend, database, OCR engine, or vector search service.
+There is no separate REST backend, database, or vector search service. OCR is performed locally through PyMuPDF and requires bundled Tesseract OCR support.
 
 ---
 
@@ -160,7 +168,7 @@ The local search flow was also manually checked with a sample question and docum
 - Local search returns matching passages, not a generative answer; queries that use words from the document work best.
 - Gemini only receives up to the first 15,000 characters of extracted text, so relevant content beyond that limit may be missed.
 - Gemini-generated page citations are checked for valid page numbers but are not independently verified against the cited text.
-- Scanned or image-only PDFs may require OCR before text can be extracted.
+- OCR accuracy for scanned PDFs depends on scan quality, resolution, handwriting, and language support.
 - Documents and chat history are held in session state and are not saved to a persistent library.
 - Gemini quota and response time depend on the Google API account and service availability.
 - There is no login system or persistent document/chat history.
