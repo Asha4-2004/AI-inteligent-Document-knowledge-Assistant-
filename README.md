@@ -95,13 +95,13 @@ Open the local URL printed by Streamlit, usually `http://localhost:8501`. The ap
 
 ## Deployment
 
-**Live demo:** Not deployed. Run locally using the setup steps above.
+**Live demo:*https://documind-asha.streamlit.app
 
 ---
 
 ## Demo Video
 
-**YouTube link:** Not recorded yet. Add a 2–3 minute walkthrough before submitting or publishing the project.
+**YouTube link:** https://youtu.be/Kw2fF5lNYJg
 
 ---
 
